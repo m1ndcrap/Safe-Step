@@ -1,0 +1,357 @@
+// Safe-Step prototype v2: 4x VL53L5CX + 4x DRV2605L + 4x ERM motors behind one PCA9548A mux.
+// Additions: if a haptic driver resets (its mode register drops back to standby), it is put back into realtime mode within 250 ms and counted (rc= in the log).
+// Mux channel 0 = FRONT, 1 = REAR, 2 = LEFT, 3 = RIGHT. Each sensor drives only its own motor. Units that are not connected are reported at start-up and simply stay off,
+// so this sketch also runs with fewer than four stations.
+#include <Wire.h>
+#include <SparkFun_VL53L5CX_Library.h>
+#include "Adafruit_DRV2605.h"
+
+// Mapping module
+namespace hm
+{
+  const uint16_t MIN_VALID_MM = 50;
+  const uint16_t MAX_VALID_MM = 3500;
+  const uint16_t NO_VIBE_THRESHOLD_MM = 1000;   // alert distance (1 m)
+  const uint16_t HYSTERESIS_MM = 80;
+  const uint8_t MIN_FELT_INTENSITY = 25;
+  const uint8_t MAX_INTENSITY = 90;
+  const uint32_t STALE_FRAME_MS = 500;
+  const uint16_t NO_TARGET = 0xFFFF;
+  const int NUM_ZONES = 64;
+
+  struct Mapper { bool active = false; };
+
+  inline bool zoneValid(uint8_t nbTargets, uint8_t targetStatus, int16_t distMm)
+  {
+    bool statusOk = nbTargets > 0 && (targetStatus == 5 || targetStatus == 6 || targetStatus == 9);
+    return statusOk && distMm >= MIN_VALID_MM && distMm <= MAX_VALID_MM;
+  }
+
+  inline uint16_t nearestValid(const int16_t *dist, const uint8_t *status, const uint8_t *nb, int n = NUM_ZONES)
+  {
+    uint16_t nearest = NO_TARGET;
+
+    for (int i = 0; i < n; i++)
+    {
+      if (!zoneValid(nb[i], status[i], dist[i])) continue;
+      if ((uint16_t)dist[i] < nearest) nearest = (uint16_t)dist[i];
+    }
+
+    return nearest;
+  }
+
+  inline uint8_t intensity(Mapper &m, uint16_t nearestMm)
+  {
+    if (nearestMm < NO_VIBE_THRESHOLD_MM) m.active = true;
+    else if (nearestMm > NO_VIBE_THRESHOLD_MM + HYSTERESIS_MM) m.active = false;
+
+    if (!m.active || nearestMm == NO_TARGET) return 0;
+
+    float n = (float)(NO_VIBE_THRESHOLD_MM - (int)nearestMm) / NO_VIBE_THRESHOLD_MM;
+
+    if (n < 0.0f) n = 0.0f;
+    if (n > 1.0f) n = 1.0f;
+
+    return MIN_FELT_INTENSITY + (uint8_t)((MAX_INTENSITY - MIN_FELT_INTENSITY) * n * n * n);
+  }
+
+  inline bool frameStale(uint32_t nowMs, uint32_t lastFrameMs) {
+    return (nowMs - lastFrameMs) > STALE_FRAME_MS;
+  }
+}
+
+// Hardware config
+const uint8_t MUX_ADDR = 0x70;
+const uint8_t NUM_UNITS = 4;
+const uint8_t MUX_CH[NUM_UNITS] = {0, 1, 2, 3};
+const char *UNIT_NAME[NUM_UNITS] = {"FRONT", "REAR", "LEFT", "RIGHT"};
+const uint32_t MOTOR_REFRESH_MS = 10;
+
+SparkFun_VL53L5CX imager[NUM_UNITS];
+VL53L5CX_ResultsData data; // shared buffer, each frame is used immediately
+Adafruit_DRV2605 drv[NUM_UNITS];
+hm::Mapper mapper[NUM_UNITS];
+
+bool drvOk[NUM_UNITS], sensorOk[NUM_UNITS];
+uint8_t outLevel[NUM_UNITS];
+uint16_t nearestMm[NUM_UNITS];
+uint32_t lastFrameMs[NUM_UNITS];
+uint32_t lastRefreshMs = 0, lastPrintMs = 0, lastHealthMs = 0;
+uint16_t drvRecoveries[NUM_UNITS];
+
+// Mux + device helpers
+bool muxSelect(uint8_t ch)
+{
+  Wire.beginTransmission(MUX_ADDR);
+  Wire.write((uint8_t)(1 << ch));
+  return Wire.endTransmission() == 0;
+}
+
+bool waitForFrame(uint8_t u, uint32_t timeoutMs)
+{
+  muxSelect(MUX_CH[u]);
+  uint32_t t = millis();
+
+  while (millis() - t < timeoutMs)
+  {
+    if (imager[u].isDataReady()) return true;
+    delay(5);
+  }
+
+  return false;
+}
+
+bool initDriver(uint8_t u)
+{
+  if (!muxSelect(MUX_CH[u])) return false;
+  if (!drv[u].begin()) return false;
+
+  drv[u].selectLibrary(1);
+  drv[u].setMode(DRV2605_MODE_REALTIME);
+  drv[u].setRealtimeValue(0);
+
+  return true;
+}
+
+// Reads the driver's MODE register (mux channel must already be selected).
+// 0x05 = realtime playback; anything else means the driver reset or went to standby.
+bool driverInRealtime()
+{
+  Wire.beginTransmission(0x5A);
+  Wire.write(0x01);
+
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(0x5A, 1) != 1) return false;
+
+  return Wire.read() == 0x05;
+}
+
+void checkDriverHealth()
+{
+  uint32_t now = millis();
+  if (now - lastHealthMs < 250) return;
+  lastHealthMs = now;
+
+  for (uint8_t u = 0; u < NUM_UNITS; u++)
+  {
+    if (!drvOk[u]) continue;
+    muxSelect(MUX_CH[u]);
+    if (driverInRealtime()) continue;
+    if (initDriver(u)) drvRecoveries[u]++; // back into realtime mode
+  }
+}
+
+void printSensorError(uint8_t u)
+{
+  Serial.print("    lib error code ");
+  Serial.print((int)imager[u].lastError.lastErrorCode);
+  Serial.print(", value ");
+  Serial.println(imager[u].lastError.lastErrorValue);
+}
+
+bool initSensor(uint8_t u)
+{
+  if (!muxSelect(MUX_CH[u]))
+  {
+    Serial.println("  mux select failed");
+    return false;
+  }
+
+  Wire.beginTransmission(0x29);
+  Serial.println(Wire.endTransmission() == 0 ? "  probe 0x29: ACK" : "  probe 0x29: NO ACK");
+
+  uint32_t t0 = millis();
+  bool ok = imager[u].begin(); // uploads ~90 KB of firmware (takes a few seconds)
+  Serial.print("  begin() ");
+  Serial.print(ok ? "true" : "false");
+  Serial.print(" after ");
+  Serial.print(millis() - t0);
+  Serial.println(" ms");
+
+  if (!ok)
+  {
+    printSensorError(u);
+    return false;
+  }
+
+  Serial.println(imager[u].setResolution(8 * 8) ? "  setResolution ok" : "  setResolution FAILED");
+  Serial.println(imager[u].setRangingFrequency(15) ? "  setRangingFrequency ok" : "  setRangingFrequency FAILED");
+  delay(300);
+
+  for (int attempt = 1; attempt <= 3; attempt++)
+  {
+    Serial.print("  attempt ");
+    Serial.print(attempt);
+    Serial.print(": startRanging ");
+    bool started = imager[u].startRanging();
+    Serial.println(started ? "ok" : "FAILED");
+    if (!started) printSensorError(u);
+
+    uint32_t w0 = millis();
+
+    if (waitForFrame(u, 3000))
+    {
+      Serial.print("  frame after ");
+      Serial.print(millis() - w0);
+      Serial.println(" ms");
+      lastFrameMs[u] = millis();
+      return true;
+    }
+
+    Serial.println("  no frame in 3 s");
+    imager[u].stopRanging();
+    delay(500);
+  }
+
+  return false;
+}
+
+void pulseMotor(uint8_t u, uint8_t level, uint32_t ms)
+{
+  muxSelect(MUX_CH[u]);
+  uint32_t t = millis();
+
+  while (millis() - t < ms)
+  {
+    drv[u].setRealtimeValue(level);
+    delay(MOTOR_REFRESH_MS);
+  }
+
+  drv[u].setRealtimeValue(0);
+}
+
+void refreshMotors()
+{
+  uint32_t now = millis();
+  if (now - lastRefreshMs < MOTOR_REFRESH_MS) return;
+  lastRefreshMs = now;
+
+  for (uint8_t u = 0; u < NUM_UNITS; u++)
+  {
+    if (!drvOk[u]) continue;
+    muxSelect(MUX_CH[u]);
+    drv[u].setRealtimeValue(outLevel[u]);
+  }
+}
+
+// Arduino entry points
+void setup()
+{
+  Serial.begin(115200);
+  delay(1000);
+  Serial.println();
+  Serial.println("Safe-Step 4-station prototype v2");
+
+  Wire.begin();
+  Wire.setClock(400000);
+  Wire.beginTransmission(MUX_ADDR);
+
+  if (Wire.endTransmission() != 0)
+  {
+    Serial.println("Mux not found at 0x70 - run the scanner sketch and check wiring");
+    while (1) delay(1000);
+  }
+
+  for (uint8_t u = 0; u < NUM_UNITS; u++)
+  {
+    drvOk[u] = initDriver(u);
+    Serial.print(UNIT_NAME[u]);
+    Serial.println(drvOk[u] ? " haptic driver OK" : " haptic driver NOT FOUND");
+  }
+
+  // Motor self-test: each motor buzzes in turn so you can confirm which is which.
+  for (uint8_t u = 0; u < NUM_UNITS; u++)
+  {
+    if (!drvOk[u]) continue;
+    Serial.print("Buzzing ");
+    Serial.println(UNIT_NAME[u]);
+    pulseMotor(u, 70, 400);
+    delay(300);
+  }
+
+  delay(1500); // let the sensors settle after power-up
+
+  for (uint8_t u = 0; u < NUM_UNITS; u++)
+  {
+    Serial.print("Starting sensor ");
+    Serial.print(UNIT_NAME[u]);
+    Serial.println(" (takes a few seconds)...");
+    sensorOk[u] = initSensor(u);
+    Serial.println(sensorOk[u] ? "  sensor OK" : "  sensor FAILED - unit will stay off");
+    nearestMm[u] = hm::NO_TARGET;
+  }
+
+  Serial.println("Summary:");
+
+  for (uint8_t u = 0; u < NUM_UNITS; u++)
+  {
+    Serial.print("  ");
+    Serial.print(UNIT_NAME[u]);
+    Serial.print(": driver ");
+    Serial.print(drvOk[u] ? "OK" : "MISSING");
+    Serial.print(", sensor ");
+    Serial.println(sensorOk[u] ? "OK" : "FAILED");
+  }
+
+  Serial.println("Running.");
+}
+
+void loop()
+{
+  for (uint8_t u = 0; u < NUM_UNITS; u++)
+  {
+    if (sensorOk[u])
+    {
+      muxSelect(MUX_CH[u]);
+
+      if (imager[u].isDataReady() && imager[u].getRangingData(&data))
+      {
+        lastFrameMs[u] = millis();
+        nearestMm[u] = hm::nearestValid(data.distance_mm, data.target_status, data.nb_target_detected);
+        outLevel[u] = hm::intensity(mapper[u], nearestMm[u]);
+      }
+
+      if (hm::frameStale(millis(), lastFrameMs[u]))
+      {
+        outLevel[u] = 0;
+        nearestMm[u] = hm::NO_TARGET;
+      }
+    }
+    else
+    {
+      outLevel[u] = 0;
+    }
+    refreshMotors(); // keep all motors alive between the slow sensor reads
+  }
+
+  checkDriverHealth();
+
+  if (millis() - lastPrintMs >= 250)
+  {
+    lastPrintMs = millis();
+
+    for (uint8_t u = 0; u < NUM_UNITS; u++)
+    {
+      Serial.print(UNIT_NAME[u]);
+      Serial.print(" ");
+
+      if (nearestMm[u] == hm::NO_TARGET) Serial.print("----");
+      else Serial.print(nearestMm[u]);
+
+      Serial.print("mm int=");
+      Serial.print(outLevel[u]);
+
+      if (drvRecoveries[u])
+      {
+        Serial.print(" rc=");
+        Serial.print(drvRecoveries[u]);
+      }
+
+      Serial.print("   ");
+    }
+
+    Serial.println();
+  }
+
+  delay(2);
+}
